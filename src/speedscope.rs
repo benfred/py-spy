@@ -128,21 +128,20 @@ enum ValueUnit {
 
 impl SpeedscopeFile {
     pub fn new(
-        samples: &HashMap<(Pid, Tid), Vec<Vec<usize>>>,
+        samples: &HashMap<(Pid, Tid), Vec<SampleRun>>,
         frames: &[Frame],
         thread_name_map: &HashMap<(Pid, Tid), String>,
         sample_rate: u64,
     ) -> SpeedscopeFile {
+        let sample_rate = sample_rate as f64;
         let mut profiles: Vec<Profile> = samples
             .iter()
-            .map(|(thread_id, samples)| {
-                let end_value = samples.len();
-                // we sample at 100 Hz, so scale the end value and weights to match the time unit
-                let scaled_end_value = end_value as f64 / sample_rate as f64;
-                let weights: Vec<f64> = samples
+            .map(|(thread_id, runs)| {
+                let sample_count: u64 = runs.iter().map(|run| run.count).sum();
+                let (samples, weights) = runs
                     .iter()
-                    .map(|_s| 1_f64 / sample_rate as f64)
-                    .collect();
+                    .map(|run| (run.frames.clone(), run.count as f64 / sample_rate))
+                    .unzip();
 
                 Profile {
                     profile_type: ProfileType::Sampled,
@@ -151,8 +150,8 @@ impl SpeedscopeFile {
                         .map_or_else(|| "py-spy".to_string(), |x| x.clone()),
                     unit: ValueUnit::Seconds,
                     start_value: 0.0,
-                    end_value: scaled_end_value,
-                    samples: samples.clone(),
+                    end_value: sample_count as f64 / sample_rate,
+                    samples,
                     weights,
                 }
             })
@@ -190,8 +189,13 @@ impl Frame {
     }
 }
 
+struct SampleRun {
+    frames: Vec<usize>,
+    count: u64,
+}
+
 pub struct Stats {
-    samples: HashMap<(Pid, Tid), Vec<Vec<usize>>>,
+    samples: HashMap<(Pid, Tid), Vec<SampleRun>>,
     frames: Vec<Frame>,
     frame_to_index: HashMap<stack_trace::Frame, usize>,
     thread_name_map: HashMap<(Pid, Tid), String>,
@@ -231,7 +235,15 @@ impl Stats {
 
         let key = (stack.pid as Pid, stack.thread_id as Tid);
 
-        self.samples.entry(key).or_default().push(frame_indices);
+        let runs = self.samples.entry(key).or_default();
+        if let Some(last) = runs.last_mut().filter(|run| run.frames == frame_indices) {
+            last.count += 1;
+        } else {
+            runs.push(SampleRun {
+                frames: frame_indices,
+                count: 1,
+            });
+        }
         let subprocesses = self.config.subprocesses;
         self.thread_name_map.entry(key).or_insert_with(|| {
             let thread_name = stack
@@ -271,7 +283,7 @@ mod tests {
     use std::io::{Cursor, Read, Seek, SeekFrom};
 
     #[test]
-    fn test_speedscope_units() {
+    fn test_speedscope_sample_weights() {
         let sample_rate = 100;
         let config = Config {
             show_line_numbers: true,
@@ -292,7 +304,7 @@ mod tests {
             is_shim_entry: false,
         };
 
-        let trace = stack_trace::StackTrace {
+        let mut trace = stack_trace::StackTrace {
             pid: 1,
             thread_id: 1,
             thread_name: None,
@@ -304,6 +316,11 @@ mod tests {
         };
 
         stats.record(&trace).unwrap();
+        stats.record(&trace).unwrap();
+        trace.frames[0].name = String::from("other");
+        stats.record(&trace).unwrap();
+        trace.frames[0].name = String::from("test");
+        stats.record(&trace).unwrap();
         stats.write(&mut cursor).unwrap();
 
         cursor.seek(SeekFrom::Start(0)).unwrap();
@@ -312,7 +329,11 @@ mod tests {
         assert!(read > 0);
         let trace: SpeedscopeFile = serde_json::from_str(&s).unwrap();
 
-        assert_eq!(trace.profiles[0].unit, ValueUnit::Seconds);
-        assert_eq!(trace.profiles[0].end_value, 1.0 / sample_rate as f64);
+        let profile = &trace.profiles[0];
+        assert_eq!(profile.unit, ValueUnit::Seconds);
+        assert_eq!(profile.samples, vec![vec![0], vec![1], vec![0]]);
+        let interval = 1.0 / sample_rate as f64;
+        assert_eq!(profile.weights, vec![2.0 * interval, interval, interval]);
+        assert_eq!(profile.end_value, 4.0 * interval);
     }
 }
