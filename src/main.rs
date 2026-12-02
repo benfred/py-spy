@@ -507,15 +507,21 @@ fn main() {
                 // as docker, and if so ask the user to check the SYS_PTRACE capability is added
                 // Otherwise, fall through to the generic error handling
                 #[cfg(target_os = "linux")]
-                if let Ok(cgroups) = std::fs::read_to_string("/proc/self/cgroup") {
-                    if cgroups.contains("/docker/") {
-                        eprintln!("Permission Denied");
-                        eprintln!("\nIt looks like you are running in a docker container. Please make sure \
-                        you started your container with the SYS_PTRACE capability. See \
-                        https://github.com/benfred/py-spy#how-do-i-run-py-spy-in-docker for \
-                        more details");
-                        std::process::exit(1);
-                    }
+                if running_in_docker() {
+                    eprintln!("Permission Denied");
+                    // concat! keeps the indentation out of the message. A
+                    // backslash-continued string would include those spaces.
+                    eprintln!(
+                        "{}",
+                        concat!(
+                            "\nIt looks like you are running in a docker container. ",
+                            "Please make sure you started your container with the ",
+                            "SYS_PTRACE capability. See ",
+                            "https://github.com/benfred/py-spy#how-do-i-run-py-spy-in-docker ",
+                            "for more details"
+                        )
+                    );
+                    std::process::exit(1);
                 }
             }
         }
@@ -523,6 +529,80 @@ fn main() {
         eprintln!("Error: {:?}", err);
         std::process::exit(1);
     }
+}
+
+/// Docker on cgroup v1 records the container id in `/proc/self/cgroup`
+/// (`/docker/<id>`). cgroup v2, the default since Docker 20.10, usually
+/// writes only `0::/` once the container has its own cgroup namespace, so
+/// that check never matches (https://github.com/benfred/py-spy/issues/614).
+/// Also accept the systemd scope name, Docker's bind mounts of
+/// `/etc/hosts` (and friends), an overlay root whose layers live under
+/// `/docker/`, and the `/.dockerenv` sentinel.
+#[cfg(target_os = "linux")]
+fn running_in_docker() -> bool {
+    let cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    let dockerenv = std::path::Path::new("/.dockerenv").exists();
+    is_running_in_docker(&cgroup, &mountinfo, dockerenv)
+}
+
+#[cfg(target_os = "linux")]
+fn is_running_in_docker(cgroup: &str, mountinfo: &str, dockerenv_exists: bool) -> bool {
+    dockerenv_exists || cgroup_is_docker(cgroup) || mountinfo_is_docker(mountinfo)
+}
+
+#[cfg(target_os = "linux")]
+fn cgroup_is_docker(cgroup: &str) -> bool {
+    cgroup.lines().any(|line| {
+        // cgroup v1 / cgroupfs: "12:memory:/docker/<id>"
+        if line.contains("/docker/") {
+            return true;
+        }
+        // systemd cgroup v2 driver, host cgroup namespace:
+        // "0::/system.slice/docker-<id>.scope"
+        // Require ".scope" so a host unit such as docker-compose.service
+        // is not treated as a container.
+        let path = line.split("::").nth(1).unwrap_or(line);
+        path.contains("/docker-") && path.contains(".scope")
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn mountinfo_is_docker(mountinfo: &str) -> bool {
+    mountinfo.lines().any(mountinfo_line_is_docker)
+}
+
+/// A mountinfo line counts as Docker only when *this* mount is one Docker
+/// creates inside the container. The host's mount table also lists overlay
+/// dirs under `/var/lib/docker`, but those are not mounted on `/` or on
+/// `/etc/hosts`, so scanning every line would mis-report the host.
+#[cfg(target_os = "linux")]
+fn mountinfo_line_is_docker(line: &str) -> bool {
+    let Some((pre, post)) = line.split_once(" - ") else {
+        return false;
+    };
+    let mut fields = pre.split_whitespace();
+    let _mount_id = fields.next();
+    let _parent = fields.next();
+    let _device = fields.next();
+    let Some(root) = fields.next() else {
+        return false;
+    };
+    let Some(mount_point) = fields.next() else {
+        return false;
+    };
+
+    let mentions_docker = |value: &str| value.contains("/docker/") || value.contains("/docker-");
+    let docker_mount = mentions_docker(root) || mentions_docker(post);
+    if !docker_mount {
+        return false;
+    }
+
+    mount_point == "/"
+        || matches!(
+            mount_point,
+            "/etc/hosts" | "/etc/hostname" | "/etc/resolv.conf"
+        )
 }
 
 #[cfg(test)]
@@ -590,5 +670,79 @@ mod filename_tests {
             output_filename(&config).unwrap(),
             "profiles/custom:name.json"
         );
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod docker_detection_tests {
+    use super::{cgroup_is_docker, is_running_in_docker, mountinfo_line_is_docker};
+
+    const CGROUP_V2_PRIVATE: &str = "0::/\n";
+
+    const CONTAINER_OVERLAY: &str = "\
+234 233 0:45 / / rw,relatime - overlay overlay rw,lowerdir=/var/lib/docker/overlay2/l/AAA,upperdir=/var/lib/docker/overlay2/CCC/diff,workdir=/var/lib/docker/overlay2/CCC/work
+235 234 8:1 /var/lib/docker/containers/0123456789abcdef/hosts /etc/hosts rw,nosuid,nodev - ext4 /dev/sda1 rw
+";
+
+    // A host that is running Docker still has overlay mounts, but they are
+    // mounted under /var/lib/docker rather than on the host root.
+    const HOST_MOUNTINFO: &str = "\
+28 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw
+456 28 0:45 / /var/lib/docker/overlay2/CCC/merged rw,relatime - overlay overlay rw,lowerdir=/var/lib/docker/overlay2/l/AAA,upperdir=/var/lib/docker/overlay2/CCC/diff
+29 28 8:1 /etc/hosts /etc/hosts rw - ext4 /dev/sda1 rw
+";
+
+    #[test]
+    fn cgroup_v1_docker_path_is_detected() {
+        let cgroup = "12:memory:/docker/0123456789abcdef\n11:devices:/docker/0123456789abcdef\n";
+        assert!(is_running_in_docker(cgroup, "", false));
+    }
+
+    #[test]
+    fn cgroup_v2_private_namespace_is_detected_from_mountinfo() {
+        // /proc/self/cgroup is only "0::/" inside a cgroup v2 container, which
+        // the old "/docker/" search missed.
+        assert!(!cgroup_is_docker(CGROUP_V2_PRIVATE));
+        assert!(is_running_in_docker(
+            CGROUP_V2_PRIVATE,
+            CONTAINER_OVERLAY,
+            false
+        ));
+    }
+
+    #[test]
+    fn cgroup_v2_hosts_bind_mount_is_detected() {
+        let mountinfo = "235 234 8:1 /var/lib/docker/containers/0123456789abcdef/resolv.conf /etc/resolv.conf rw - ext4 /dev/sda1 rw\n";
+        assert!(mountinfo_line_is_docker(mountinfo.trim_end()));
+        assert!(is_running_in_docker(CGROUP_V2_PRIVATE, mountinfo, false));
+    }
+
+    #[test]
+    fn cgroup_v2_dockerenv_is_detected() {
+        assert!(is_running_in_docker(CGROUP_V2_PRIVATE, "", true));
+    }
+
+    #[test]
+    fn systemd_cgroup_v2_scope_is_detected() {
+        let cgroup = "0::/system.slice/docker-0123456789abcdef.scope\n";
+        assert!(is_running_in_docker(cgroup, "", false));
+    }
+
+    #[test]
+    fn host_with_docker_mounts_is_not_a_container() {
+        let cgroup = "0::/user.slice/user-1000.slice/session-1.scope\n";
+        assert!(!is_running_in_docker(cgroup, HOST_MOUNTINFO, false));
+    }
+
+    #[test]
+    fn docker_compose_service_on_the_host_is_not_a_container() {
+        let cgroup = "0::/system.slice/docker-compose.service\n";
+        assert!(!cgroup_is_docker(cgroup));
+        assert!(!is_running_in_docker(cgroup, HOST_MOUNTINFO, false));
+    }
+
+    #[test]
+    fn bare_cgroup_v2_is_not_docker() {
+        assert!(!is_running_in_docker(CGROUP_V2_PRIVATE, "", false));
     }
 }
