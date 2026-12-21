@@ -153,6 +153,20 @@ for new processes being created, and automatically attach to them and include sa
 the output. The record view will include the PID and cmdline of each program in the callstack,
 with subprocesses appearing as children of their parent processes.
 
+### How can I profile Python in a virtual environment on Windows?
+
+Some Windows virtual environments use a `python.exe` launcher that starts
+the interpreter in a child process. If `py-spy record` cannot find the
+Python version when you launch your script this way, activate the
+environment and add `-s` (short for `--subprocesses`):
+
+```console
+py-spy record -s -o profile.svg -- python my_script.py
+```
+
+This tells py-spy to follow the launcher to its child process. It is not
+required just because you are using a virtual environment.
+
 ### When do you need to run as sudo?
 
 py-spy works by reading memory from a different python process, and this might not be allowed for security reasons depending on
