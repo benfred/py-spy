@@ -204,6 +204,11 @@ Passing the ```--gil``` flag will only include traces for threads that are holdi
 might be a more accurate view of how your python program is spending its time, though you should
 be aware that this will miss activity in extensions that release the GIL while still active.
 
+When `py-spy record` is given both `--gil` and `--idle`, `--idle` disables the
+activity filter, not the GIL filter. A thread that py-spy considers idle can be
+recorded if it holds the GIL. Threads that do not hold the GIL are still
+excluded.
+
 ### Why am I having issues profiling /usr/bin/python on OSX?
 
 OSX has a feature called [System Integrity Protection](https://en.wikipedia.org/wiki/System_Integrity_Protection) that prevents even the root user from reading memory from any binary located in /usr/bin. Unfortunately, this includes the python interpreter that ships with OSX.
