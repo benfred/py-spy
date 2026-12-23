@@ -107,6 +107,15 @@ jobs:
             aarch64-unknown-linux-musl,
             x86_64-unknown-linux-musl,
           ]
+        include:
+          - target: i686-unknown-linux-musl
+            compatibility: manylinux_2_5
+          - target: armv7-unknown-linux-musleabihf
+            compatibility: manylinux_2_17
+          - target: aarch64-unknown-linux-musl
+            compatibility: manylinux_2_17
+          - target: x86_64-unknown-linux-musl
+            compatibility: manylinux_2_5
     container:
       image: ghcr.io/benfred/rust-musl-cross:${{ matrix.target }}
       env:
@@ -118,13 +127,13 @@ jobs:
       - name: Build
         run: |
           python3 -m pip install --upgrade maturin
-          maturin build --release -o dist --target ${{ matrix.target }} --features unwind
+          maturin build --release -o dist --target ${{ matrix.target }} --compatibility ${{ matrix.compatibility }} --features unwind
           maturin sdist -o dist
         if: ${{ matrix.target != 'i686-unknown-linux-musl' }}
       - name: Build
         run: |
           python3 -m pip install --upgrade maturin
-          maturin build --release -o dist --target ${{ matrix.target }}
+          maturin build --release -o dist --target ${{ matrix.target }} --compatibility ${{ matrix.compatibility }}
           maturin sdist -o dist
         if: ${{ matrix.target == 'i686-unknown-linux-musl' }}
       - name: Rename Wheels
