@@ -16,7 +16,7 @@ use crate::python_data_access::format_variable;
 use crate::python_interpreters::{dispatch_by_version, InterpreterState, ThreadState};
 use crate::python_process_info::{get_python_version, PythonProcessInfo, PythonProcessLayout};
 use crate::python_threading::thread_name_lookup;
-use crate::stack_trace::{get_gil_threadid, get_stack_trace, StackTrace};
+use crate::stack_trace::{get_gil_threadid, get_stack_trace_with_shim, StackTrace};
 use crate::version::Version;
 
 /// Lets you retrieve stack traces of a running python program
@@ -189,7 +189,7 @@ impl PythonSpy {
                 continue;
             }
 
-            let mut trace = get_stack_trace(
+            let (mut trace, leading_shim) = get_stack_trace_with_shim(
                 &thread,
                 &self.process,
                 self.config.dump_locals > 0,
@@ -254,6 +254,9 @@ impl PythonSpy {
                 trace.active = !self._heuristic_is_thread_idle(&trace);
             }
 
+            #[cfg(not(feature = "unwind"))]
+            let _ = leading_shim;
+
             // Merge in the native stack frames if necessary
             #[cfg(feature = "unwind")]
             {
@@ -263,7 +266,13 @@ impl PythonSpy {
                             .os_thread_id
                             .ok_or_else(|| format_err!("failed to get os threadid"))?;
                         let os_thread = remoteprocess::Thread::new(thread_id as Tid)?;
-                        trace.frames = native.merge_native_thread(&trace.frames, &os_thread)?
+                        trace.frames = native.merge_native_thread(
+                            &trace.frames,
+                            &os_thread,
+                            leading_shim
+                                && self.version.major == 3
+                                && matches!(self.version.minor, 12 | 13),
+                        )?
                     }
                 }
             }

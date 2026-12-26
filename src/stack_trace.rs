@@ -126,6 +126,21 @@ where
     T: ThreadState,
     P: ProcessMemory,
 {
+    get_stack_trace_with_shim(thread, process, copy_locals, lineno, type_checks)
+        .map(|(trace, _)| trace)
+}
+
+pub(crate) fn get_stack_trace_with_shim<T, P>(
+    thread: &T,
+    process: &P,
+    copy_locals: bool,
+    lineno: LineNo,
+    type_checks: &TypeChecks,
+) -> Result<(StackTrace, bool), Error>
+where
+    T: ThreadState,
+    P: ProcessMemory,
+{
     // TODO: just return frames here? everything else probably should be returned out of scope
     let mut frames = Vec::new();
 
@@ -147,6 +162,7 @@ where
         }
     };
 
+    let mut leading_shim = false;
     let mut visited = 0;
     while !frame_ptr.is_null() {
         previous_frame_ptr = frame_ptr;
@@ -161,6 +177,9 @@ where
             .context("Failed to copy PyFrameObject")?;
 
         if !frame.is_python_frame() {
+            if frames.is_empty() {
+                leading_shim = visited == 1 && frame.is_entry();
+            }
             frame_ptr = frame.back();
             set_last_frame_as_shim_entry(&mut frames);
             continue;
@@ -255,7 +274,7 @@ where
     // First frame is always a shim
     set_last_frame_as_shim_entry(&mut frames);
 
-    Ok(StackTrace {
+    let trace = StackTrace {
         pid: 0,
         frames,
         thread_id: thread.thread_id(),
@@ -264,7 +283,8 @@ where
         active: true,
         os_thread_id: thread.native_thread_id(),
         process_info: None,
-    })
+    };
+    Ok((trace, leading_shim))
 }
 
 impl StackTrace {

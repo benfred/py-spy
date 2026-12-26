@@ -53,6 +53,7 @@ impl NativeStack {
         &mut self,
         frames: &Vec<Frame>,
         thread: &remoteprocess::Thread,
+        leading_shim: bool,
     ) -> Result<Vec<Frame>, Error> {
         if self.should_reload {
             self.symbolicator.reload()?;
@@ -63,15 +64,17 @@ impl NativeStack {
         let native_stack = self.get_thread(thread)?;
 
         // TODO: merging the two stack together could happen outside of thread lock
-        self.merge_native_stack(frames, native_stack)
+        self.merge_native_stack(frames, native_stack, leading_shim)
     }
     pub fn merge_native_stack(
         &mut self,
         frames: &Vec<Frame>,
         native_stack: Vec<u64>,
+        leading_shim: bool,
     ) -> Result<Vec<Frame>, Error> {
         let mut python_frame_index = 0;
         let mut merged = Vec::new();
+        let mut entries = Vec::new();
 
         // merge the native_stack and python stack together
         for addr in native_stack {
@@ -90,6 +93,9 @@ impl NativeStack {
                         }
                     }
                     MergeType::MergePythonFrame => {
+                        if leading_shim {
+                            entries.push((merged.len(), python_frame_index));
+                        }
                         // if we have a corresponding python frame for the evalframe
                         // merge it into the stack. (if we're out of bounds a later
                         // check will pick up - and report overall totals mismatch)
@@ -175,9 +181,8 @@ impl NativeStack {
                     merged.push(frame.clone());
                 }
             } else if python_frame_index == frames.len() + 1 {
-                // if we have seen exactly one more python frame in the native stack than the python stack - let it go.
-                // (can happen when the python stack has been unwound, but haven't exited the PyEvalFrame function
-                // yet)
+                // During cleanup the innermost evaluator may have only its shim left.
+                shift_python_blocks(&mut merged, &entries, frames.len());
                 info!(
                     "Have {} native and {} python threads in stack - allowing for now",
                     python_frame_index,
@@ -374,4 +379,31 @@ fn ignore_frame(function: &str, module: &str) -> bool {
     }
 
     false
+}
+
+// In leaf-first order each Python block belongs to the next evaluator.
+fn shift_python_blocks<T>(merged: &mut [T], entries: &[(usize, usize)], python_count: usize) {
+    if entries.last().map(|&(_, index)| index) != Some(python_count) {
+        return;
+    }
+    for pair in entries.windows(2) {
+        let (start, python) = pair[0];
+        let (end, next_python) = pair[1];
+        merged[start..end].rotate_left(next_python - python);
+    }
+}
+
+#[test]
+fn empty_innermost_evaluator_keeps_native_callbacks_with_their_callers() {
+    let mut stack = ["cleanup", "outer", "caller", "callback", "module", "invoke"];
+    let original = stack;
+    shift_python_blocks(&mut stack, &[], 3);
+    assert_eq!(stack, original);
+    shift_python_blocks(&mut stack, &[(1, 0), (4, 2)], 3);
+    assert_eq!(stack, original);
+    shift_python_blocks(&mut stack, &[(1, 0), (4, 2), (6, 3)], 3);
+    assert_eq!(
+        stack,
+        ["cleanup", "callback", "outer", "caller", "invoke", "module"]
+    );
 }
