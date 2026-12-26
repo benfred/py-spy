@@ -47,6 +47,8 @@ pub struct Config {
     #[doc(hidden)]
     pub collect_thread_names: bool,
     #[doc(hidden)]
+    pub excluded_thread_names: Vec<String>,
+    #[doc(hidden)]
     pub subprocesses: bool,
     #[doc(hidden)]
     pub gil_only: bool,
@@ -146,6 +148,7 @@ impl Default for Config {
             include_idle: false,
             include_thread_ids: false,
             collect_thread_names: true,
+            excluded_thread_names: Vec::new(),
             hide_progress: false,
             capture_output: true,
             dump_json: false,
@@ -289,6 +292,13 @@ impl Config {
                     .long("threads")
                     .help("Show thread ids in the output")
                     .action(ArgAction::SetTrue),
+            )
+            .arg(
+                Arg::new("exclude-thread")
+                    .long("exclude-thread")
+                    .value_name("NAME")
+                    .help("Skip threads with this exact Python name (can be repeated)")
+                    .action(ArgAction::Append),
             )
             .arg(gil.clone())
             .arg(idle.clone())
@@ -436,6 +446,12 @@ impl Config {
                     LineNo::LastInstruction
                 };
                 config.include_thread_ids = matches.get_flag("threads");
+                config.excluded_thread_names = matches
+                    .get_many::<String>("exclude-thread")
+                    .into_iter()
+                    .flatten()
+                    .cloned()
+                    .collect();
                 if matches.get_flag("nolineno") && matches.get_flag("function") {
                     eprintln!("--function & --nolinenos can't be used together");
                     std::process::exit(1);
@@ -563,6 +579,19 @@ mod tests {
     }
 
     #[test]
+    fn test_record_exclude_thread() {
+        let config = get_config(
+            "py-spy record -p 1234 -f raw --exclude-thread Worker --exclude-thread QueueFeederThread",
+        )
+        .unwrap();
+        assert_eq!(
+            config.excluded_thread_names,
+            ["Worker", "QueueFeederThread"]
+        );
+        assert!(!config.include_thread_ids);
+    }
+
+    #[test]
     fn test_parse_record_args() {
         // basic use case
         let config = get_config("py-spy record --pid 1234 --output foo").unwrap();
@@ -570,6 +599,7 @@ mod tests {
         assert_eq!(config.filename, Some(String::from("foo")));
         assert_eq!(config.format, Some(FileFormat::flamegraph));
         assert_eq!(config.command, String::from("record"));
+        assert!(config.excluded_thread_names.is_empty());
 
         // same command using short versions of everything
         let short_config = get_config("py-spy r -p 1234 -o foo").unwrap();
