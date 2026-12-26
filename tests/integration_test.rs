@@ -234,6 +234,32 @@ fn test_thread_names() {
 }
 
 #[test]
+fn test_exclude_thread_names() {
+    #[cfg(target_os = "macos")]
+    if unsafe { libc::geteuid() } != 0 {
+        return;
+    }
+
+    let config = Config {
+        include_idle: true,
+        excluded_thread_names: vec!["NamedThread-0".into(), "NamedThread-2".into()],
+        ..Default::default()
+    };
+    let mut runner = StepRunner::new(config, "./tests/scripts/thread_names_unnamed.py");
+    if runner.spy.version.major == 3 && runner.spy.version.minor < 6 {
+        return;
+    }
+
+    let traces = runner.spy.get_stack_traces().unwrap();
+    let mut names: Vec<_> = traces.iter().map(|t| t.thread_name.as_deref()).collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [None, None, Some("MainThread"), Some("NamedThread-1")]
+    );
+}
+
+#[test]
 fn test_skip_thread_names() {
     #[cfg(target_os = "macos")]
     {

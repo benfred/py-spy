@@ -189,6 +189,14 @@ impl PythonSpy {
                 continue;
             }
 
+            if !self.config.excluded_thread_names.is_empty()
+                && self
+                    ._get_python_thread_name(&mut did_thread_name_lookup, python_thread_id)
+                    .is_some_and(|name| self.config.excluded_thread_names.contains(&name))
+            {
+                continue;
+            }
+
             let mut trace = get_stack_trace(
                 &thread,
                 &self.process,
