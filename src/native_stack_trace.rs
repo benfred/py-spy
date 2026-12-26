@@ -82,7 +82,7 @@ impl NativeStack {
             let is_python_addr = self.python.as_ref().map_or(false, |m| m.contains(addr))
                 || self.libpython.as_ref().map_or(false, |m| m.contains(addr));
             let merge_frame = &mut |frame: &remoteprocess::StackFrame| {
-                match self.get_merge_strategy(is_python_addr, frame) {
+                match Self::get_merge_strategy(is_python_addr, frame.function.as_deref()) {
                     MergeType::Ignore => {}
                     MergeType::MergeNativeFrame => {
                         if let Some(python_frame) = self.translate_native_frame(frame) {
@@ -200,13 +200,12 @@ impl NativeStack {
         Ok(merged)
     }
 
-    fn get_merge_strategy(
-        &self,
-        check_python: bool,
-        frame: &remoteprocess::StackFrame,
-    ) -> MergeType {
+    fn get_merge_strategy(check_python: bool, function: Option<&str>) -> MergeType {
         if check_python {
-            if let Some(ref function) = frame.function {
+            if let Some(function) = function {
+                if function == "take_gil" {
+                    return MergeType::MergeNativeFrame;
+                }
                 // We want to include some internal python functions. For example, calls like time.sleep
                 // or os.kill etc are implemented as builtins in the interpreter and filtering them out
                 // is misleading. Create a set of whitelisted python function prefixes to include
@@ -374,4 +373,21 @@ fn ignore_frame(function: &str, module: &str) -> bool {
     }
 
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keep_gil_acquisition_without_matching_other_take_functions() {
+        assert!(matches!(
+            NativeStack::get_merge_strategy(true, Some("take_gil")),
+            MergeType::MergeNativeFrame
+        ));
+        assert!(matches!(
+            NativeStack::get_merge_strategy(true, Some("take_gil_state")),
+            MergeType::Ignore
+        ));
+    }
 }
